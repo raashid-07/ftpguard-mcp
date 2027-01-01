@@ -61,5 +61,13 @@
   ],
   "overrides": {
     "uuid": "^11.1.1"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raashid-07/ftpguard-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/raashid-07/ftpguard-mcp/issues"
+  },
+  "homepage": "https://github.com/raashid-07/ftpguard-mcp#readme"
 }
