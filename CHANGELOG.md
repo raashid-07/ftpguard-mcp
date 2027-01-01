@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.0 (unreleased)
+
+First version of ftpguard-mcp, forked from [mcp-server-ftp](https://github.com/alxspiker/mcp-server-ftp) 1.4.1.
+
+### Changed defaults (differs from upstream)
+- SFTP needs `FTP_HOST_KEY_SHA256`. `FTP_ALLOW_UNKNOWN_HOST_KEY=true` restores the old behaviour.
+- `delete-directory` removes empty directories only. Recursion needs `recursive: true` and `FTP_ALLOW_RECURSIVE_DELETE=true`.
+- Root and login folders cannot be deleted or moved.
+- Errors and logs no longer contain server replies, usernames or remote paths.
+- Node.js 20 or newer.
+
+### Added
+- Local backups with `list-backups` and `restore-backup` (`FTP_BACKUP_DIR`).
+- `dryRun` on every changing tool, and `FTP_DRY_RUN`.
+- Opt-in atomic writes (`FTP_ATOMIC_WRITES`).
+- `FTP_MAX_INLINE_BYTES` (**default 10 MiB**, previously unlimited), `FTP_MAX_TRANSFER_BYTES`, `FTP_TIMEOUT_MS`.
+- Symbolic links below `FTP_ROOT` are refused; SFTP recursive delete never follows links.
+- Transfers no longer use a shared temporary folder.
+- A failed macOS Keychain write no longer repeats the key in its error.
+- `FTP_READ_ONLY`, `FTP_ROOT`, `FTP_DEBUG` (redacted protocol trace).
+- FTP sessions end with `QUIT`, so servers with per-address connection limits free the slot.
+
+### Fixed
+- `edit-file` no longer treats `$&`, `$$`, `` $` `` and `$'` in the new text as replacement patterns.
+
+### Removed
+- The hosted Apify Actor, directory automation tools and editor plugin manifests.
+
+# Upstream history (mcp-server-ftp)
+
 ## 1.4.1 — 2026-11-20
 
 ### Security

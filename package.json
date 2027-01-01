@@ -1,30 +1,31 @@
 {
-  "name": "mcp-server-ftp",
-  "version": "1.4.1",
-  "description": "Model Context Protocol server for FTP access",
+  "name": "ftpguard-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for FTP, FTPS and SFTP hosting with guardrails: read-only mode, folder confinement, backups and rollback, dry run, safe deletes and SFTP host key checks.",
   "main": "build/index.js",
   "type": "module",
   "bin": {
-    "mcp-server-ftp": "./build/index.js"
+    "ftpguard-mcp": "./build/index.js"
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "npm run build && node test/run.mjs",
     "start": "node build/index.js",
     "dev": "npm run build && npm start",
-    "prepublishOnly": "npm run build",
     "encrypt-env": "node scripts/encrypt-env.js",
     "store-key": "node scripts/store-key.js",
-    "start:apify": "node build/apify.js"
+    "prepack": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\" && tsc"
   },
   "keywords": [
     "mcp",
-    "ftp",
-    "cli",
     "model-context-protocol",
+    "ftp",
+    "ftps",
+    "sftp",
+    "deployment",
     "claude"
   ],
-  "author": "alxspiker (https://github.com/alxspiker)",
+  "author": "ftpguard-mcp contributors",
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -35,7 +36,6 @@
   "devDependencies": {
     "@types/node": "^20.9.0",
     "@types/ssh2-sftp-client": "^9.0.6",
-    "apify": "^3.7.2",
     "ftp-srv": "^4.6.3",
     "selfsigned": "^5.5.0",
     "ssh2": "^1.17.0",
@@ -43,21 +43,23 @@
   },
   "files": [
     "build",
+    "scripts/encrypt-env.js",
+    "scripts/store-key.js",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=18.14.0"
+    "node": ">=20"
   },
   "optionalDependencies": {
     "keytar": "^7.9.0"
   },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/alxspiker/mcp-server-ftp.git"
-  },
-  "bugs": {
-    "url": "https://github.com/alxspiker/mcp-server-ftp/issues"
-  },
-  "homepage": "https://github.com/alxspiker/mcp-server-ftp#readme"
+  "private": true,
+  "contributors": [
+    "alxspiker (https://github.com/alxspiker), author of mcp-server-ftp"
+  ],
+  "overrides": {
+    "uuid": "^11.1.1"
+  }
 }

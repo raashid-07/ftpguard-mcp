@@ -2,12 +2,11 @@ import { Client, enterPassiveModeIPv6 } from "basic-ftp";
 import type { FTPContext, FTPResponse } from "basic-ftp";
 // basic-ftp exports these two only from its transfer module, not from the package root.
 import { connectForPassiveTransfer, parsePasvResponse } from "basic-ftp/dist/transfer.js";
-import * as fs from "fs";
-import * as path from "path";
-import * as os from "os";
 import { isUtf8 } from "buffer";
-import { randomUUID } from "crypto";
+import { posix } from "path";
 import type { Readable, Writable } from "stream";
+import { failure, safeErrorSummary, sanitizeTrace, SafeError } from "./errors.js";
+import { Connector, Entry, FileEncoding, Session, bufferStream } from "./session.js";
 
 // Define FTP config interface
 export interface FtpConfig {
@@ -17,9 +16,10 @@ export interface FtpConfig {
   password: string;
   secure: boolean;
   rejectUnauthorized?: boolean;
+  timeoutMs?: number; // longest silence on the control or data connection
 }
 
-export type FileEncoding = "utf8" | "base64";
+export type { FileEncoding };
 
 // PASV fallback for servers without EPSV: use only the port from the reply and open the
 // data connection to the host the control connection already uses. Servers behind NAT
@@ -38,31 +38,114 @@ async function enterPassiveModeControlHost(ftp: FTPContext): Promise<FTPResponse
 }
 
 class ControlHostClient extends Client {
-  constructor() {
-    super();
+  constructor(timeoutMs?: number) {
+    super(timeoutMs);
     this.prepareTransfer = this._enterFirstCompatibleMode([enterPassiveModeIPv6, enterPassiveModeControlHost]);
   }
 }
 
+const TYPES = { 1: "file", 2: "directory", 3: "symlink" } as const;
+
+function ftpSession(client: Client): Session {
+  const inside = async <T>(operation: () => Promise<T>): Promise<T> => {
+    // basic-ftp's recursive helpers change directory; come back so relative paths keep their meaning.
+    const start = await client.pwd();
+    try {
+      return await operation();
+    } finally {
+      await client.cd(start);
+    }
+  };
+  return {
+    async list(dir) {
+      const list = await client.list(dir);
+      return list
+        .filter((item) => item.name !== "." && item.name !== "..")
+        .map((item): Entry => {
+          const p = item.permissions;
+          return {
+            name: item.name,
+            type: TYPES[item.type as 1 | 2 | 3] ?? "other",
+            size: item.size,
+            modifiedDate: item.modifiedAt ? item.modifiedAt.toISOString() : "",
+            ...(p ? { mode: p.user * 64 + p.group * 8 + p.world } : {}),
+          };
+        });
+    },
+    async size(path) {
+      try {
+        return await client.size(path);
+      } catch (error) {
+        if ((error as { code?: number }).code === 550) return null;
+        throw error;
+      }
+    },
+    async download(path, to: Writable) { await client.downloadTo(to, path); },
+    async upload(from: Readable, path) { await client.uploadFrom(from, path); },
+    async append(data, path) { await client.appendFrom(bufferStream(data), path); },
+    async makeDirectory(path) { await inside(() => client.ensureDir(path)); },
+    async remove(path) { await client.remove(path); },
+    async removeEmptyDirectory(path) { await client.removeEmptyDir(path); },
+    async removeTree(path) { await client.removeDir(path); },
+    async rename(from, to) { await client.rename(from, to); },
+    // RNFR/RNTO overwrites on most Unix servers and is refused by others.
+    async replace(from, to) { await client.rename(from, to); },
+    async chmod(path, mode) {
+      if (/[\r\n]/.test(path)) throw new SafeError("invalid path");
+      await client.send(`SITE CHMOD ${mode.toString(8)} ${posix.normalize(path)}`);
+    },
+  };
+}
+
 // Create FTP client wrapper
-export class FtpClient {
+export class FtpClient implements Connector {
   private config: FtpConfig;
-  private tempDir: string;
 
   constructor(config: FtpConfig) {
     this.config = config;
-    this.tempDir = path.join(os.tmpdir(), "mcp-ftp-temp");
+  }
 
-    // Create temp directory if it doesn't exist
-    if (!fs.existsSync(this.tempDir)) {
-      fs.mkdirSync(this.tempDir, { recursive: true });
+  async run<T>(action: string, operation: (session: Session) => Promise<T>): Promise<T> {
+    try {
+      return await this.withConnection((client) => operation(ftpSession(client)));
+    } catch (error) {
+      throw failure(action, error);
     }
+  }
+
+  // Shorthands used by the connection-level tests.
+  listDirectory(remotePath: string): Promise<Entry[]> {
+    return this.run("list directory", (session) => session.list(remotePath));
+  }
+
+  async downloadFile(remotePath: string): Promise<{ content: string; encoding: FileEncoding }> {
+    const chunks: Buffer[] = [];
+    const { Writable } = await import("stream");
+    await this.run("download file", (session) => session.download(remotePath, new Writable({
+      write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); },
+    })));
+    const buffer = Buffer.concat(chunks);
+    return isUtf8(buffer)
+      ? { content: buffer.toString("utf8"), encoding: "utf8" }
+      : { content: buffer.toString("base64"), encoding: "base64" };
+  }
+
+  uploadFile(remotePath: string, content: string, encoding: FileEncoding = "utf8"): Promise<void> {
+    return this.run("upload file", (session) => session.upload(bufferStream(Buffer.from(content, encoding)), remotePath));
   }
 
   // Runs an operation on a fresh connection, guaranteeing disconnect even on error
   private async withConnection<T>(operation: (client: Client) => Promise<T>): Promise<T> {
-    const client = new ControlHostClient();
-    client.ftp.verbose = false; // Set to true for debugging
+    const client = new ControlHostClient(this.config.timeoutMs);
+    const started = Date.now();
+    const debug = process.env.FTP_DEBUG === "1";
+    // stderr only: stdout carries the MCP protocol.
+    const trace = (message: string) => {
+      if (debug) console.error(`[ftp-debug +${Date.now() - started}ms] ${message}`);
+    };
+    client.ftp.verbose = debug;
+    if (debug) client.ftp.log = (message: string) => trace(sanitizeTrace(message));
+    let loggedIn = false;
     try {
       await client.access({
         host: this.config.host,
@@ -72,142 +155,39 @@ export class FtpClient {
         secure: this.config.secure,
         ...(this.config.secure ? { secureOptions: { rejectUnauthorized: this.config.rejectUnauthorized !== false } } : {})
       });
+      loggedIn = true;
       return await operation(client);
-    } finally {
-      client.close();
-    }
-  }
-
-  async listDirectory(remotePath: string): Promise<Array<{name: string, type: string, size: number, modifiedDate: string}>> {
-    try {
-      const list = await this.withConnection((client) => client.list(remotePath));
-
-      return list.map(item => ({
-        name: item.name,
-        type: item.type === 1 ? "file" : item.type === 2 ? "directory" : "other",
-        size: item.size,
-        modifiedDate: item.modifiedAt ? item.modifiedAt.toISOString() : ""
-      }));
     } catch (error) {
-      console.error("List directory error:", error);
-      throw new Error(`Failed to list directory: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  async downloadFile(remotePath: string): Promise<{content: string, encoding: FileEncoding}> {
-    const tempFilePath = path.join(this.tempDir, `download-${randomUUID()}-${path.basename(remotePath)}`);
-    try {
-      await this.withConnection((client) => client.downloadTo(tempFilePath, remotePath));
-
-      // Read as raw bytes; only decode as utf8 when the content actually is valid utf8,
-      // otherwise fall back to base64 so binary files survive the round trip
-      const buffer = fs.readFileSync(tempFilePath);
-      if (isUtf8(buffer)) {
-        return { content: buffer.toString("utf8"), encoding: "utf8" };
+      trace(`failed: ${safeErrorSummary(error)}`);
+      throw error;
+    } finally {
+      // Without a login there is no session to end, and QUIT could stall on a broken TLS socket.
+      if (loggedIn) {
+        await FtpClient.quit(client);
+        // Give the server a moment to release its per-IP connection slot.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      } else {
+        client.close();
       }
-      return { content: buffer.toString("base64"), encoding: "base64" };
-    } catch (error) {
-      console.error("Download file error:", error);
-      throw new Error(`Failed to download file: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // Say goodbye before dropping the socket, waiting at most 3 s. Servers that limit connections
+  // per address keep an abandoned session counted, which makes later calls fail with 421.
+  private static async quit(client: Client): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      if (!client.closed) {
+        await Promise.race([
+          client.send("QUIT"),
+          new Promise((resolve) => { timer = setTimeout(resolve, 3000); }),
+        ]);
+      }
+    } catch {
+      // The connection is being discarded anyway; a failed QUIT must not hide the real result.
     } finally {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-    }
-  }
-
-  async uploadFile(remotePath: string, content: string, encoding: FileEncoding = "utf8"): Promise<boolean> {
-    const tempFilePath = path.join(this.tempDir, `upload-${randomUUID()}-${path.basename(remotePath)}`);
-    try {
-      fs.writeFileSync(tempFilePath, Buffer.from(content, encoding));
-
-      await this.withConnection((client) => client.uploadFrom(tempFilePath, remotePath));
-      return true;
-    } catch (error) {
-      console.error("Upload file error:", error);
-      throw new Error(`Failed to upload file: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-    }
-  }
-
-  /** Upload from an already-open local stream. Returns the remote size when the server reports it (SIZE), else null. */
-  async uploadLocalStream(source: Readable, remotePath: string): Promise<number | null> {
-    try {
-      return await this.withConnection(async (client) => {
-        await client.uploadFrom(source, remotePath);
-        try {
-          return await client.size(remotePath);
-        } catch {
-          return null;
-        }
-      });
-    } catch (error) {
-      console.error("Upload local file error:", error);
-      throw new Error(`Failed to upload file: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  /** Download into a caller-owned writable stream (the caller opened the destination file exclusively). */
-  async downloadToStream(remotePath: string, destination: Writable): Promise<void> {
-    try {
-      await this.withConnection((client) => client.downloadTo(destination, remotePath));
-    } catch (error) {
-      console.error("Download to local error:", error);
-      throw new Error(`Failed to download file: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  async createDirectory(remotePath: string): Promise<boolean> {
-    try {
-      await this.withConnection((client) => client.ensureDir(remotePath));
-      return true;
-    } catch (error) {
-      console.error("Create directory error:", error);
-      throw new Error(`Failed to create directory: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  async deleteFile(remotePath: string): Promise<boolean> {
-    try {
-      await this.withConnection((client) => client.remove(remotePath));
-      return true;
-    } catch (error) {
-      console.error("Delete file error:", error);
-      throw new Error(`Failed to delete file: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  async deleteDirectory(remotePath: string): Promise<boolean> {
-    try {
-      await this.withConnection((client) => client.removeDir(remotePath));
-      return true;
-    } catch (error) {
-      console.error("Delete directory error:", error);
-      throw new Error(`Failed to delete directory: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  async appendFile(remotePath: string, content: string, encoding: FileEncoding = "utf8"): Promise<boolean> {
-    const tempFilePath = path.join(this.tempDir, `append-${randomUUID()}-${path.basename(remotePath)}`);
-    try {
-      fs.writeFileSync(tempFilePath, Buffer.from(content, encoding));
-
-      await this.withConnection((client) => client.appendFrom(tempFilePath, remotePath));
-      return true;
-    } catch (error) {
-      console.error("Append file error:", error);
-      throw new Error(`Failed to append to file: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-    }
-  }
-
-  async rename(fromPath: string, toPath: string): Promise<boolean> {
-    try {
-      await this.withConnection((client) => client.rename(fromPath, toPath));
-      return true;
-    } catch (error) {
-      console.error("Rename error:", error);
-      throw new Error(`Failed to rename: ${error instanceof Error ? error.message : String(error)}`);
+      clearTimeout(timer);
+      client.close();
     }
   }
 }

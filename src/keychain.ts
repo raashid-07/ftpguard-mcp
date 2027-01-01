@@ -65,7 +65,8 @@ function macosSet(key: string): void {
     const stderr = extractStderr(execErr);
     // Prefer stderr from the CLI; fall back to the error's own message so
     // there is always something actionable in the thrown error.
-    const detail = stderr || execErr.message || `exit code ${execErr.status ?? "unknown"}`;
+    // Never execErr.message: it repeats the command line, which contains the key.
+    const detail = stderr.split(key).join("###") || `exit code ${execErr.status ?? "unknown"}`;
     throw new Error(`Failed to write to macOS Keychain via \`security\` CLI: ${detail}`);
   }
 }

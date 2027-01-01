@@ -63,6 +63,7 @@ async function withServer(protocol, fn, { gate } = {}) {
         FTP_PORT: String(server.port),
         FTP_USER: USER,
         FTP_PASSWORD: PASSWORD,
+        ...(server.fingerprint ? { FTP_HOST_KEY_SHA256: server.fingerprint } : {}),
         ...env,
       },
       stderr: "pipe",

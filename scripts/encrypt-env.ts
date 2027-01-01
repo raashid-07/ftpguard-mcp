@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Utility to encrypt FTP credential env vars for use with mcp-server-ftp.
+ * Utility to encrypt FTP credential env vars for use with ftpguard-mcp.
  *
  * Build first:
  *   npm run build

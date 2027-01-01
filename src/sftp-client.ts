@@ -2,10 +2,10 @@ import Ssh2SftpClient from "ssh2-sftp-client";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { isUtf8 } from "buffer";
-import { randomUUID } from "crypto";
-import type { Readable, Writable } from "stream";
-import type { FileEncoding } from "./ftp-client.js";
+import { createHash } from "crypto";
+import { PassThrough, Readable, Writable } from "stream";
+import { failure, SafeError } from "./errors.js";
+import { Connector, Entry, Session } from "./session.js";
 import { isOnePasswordRef, readOnePasswordSecret } from "./onepassword.js";
 
 export interface SftpConfig {
@@ -16,6 +16,8 @@ export interface SftpConfig {
   passphrase: string;     // decrypted passphrase for SSH private key; ignored when no key is found
   privateKeyPath: string; // path to SSH private key, or a 1Password reference (op://vault/item/field)
   hostKeySha256?: string; // base64 SHA-256 of the SSH host key
+  allowUnknownHostKey?: boolean; // connect without checking the host key
+  timeoutMs?: number;             // longest wait without progress
 }
 
 function resolvePrivateKey(keyPath: string): Buffer | undefined {
@@ -31,21 +33,101 @@ function resolvePrivateKey(keyPath: string): Buffer | undefined {
 
 const DEFAULT_KEY_PATHS = ["~/.ssh/id_ed25519", "~/.ssh/id_rsa", "~/.ssh/id_ecdsa"];
 
+const fingerprintOf = (key: Buffer) => createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
+
 async function safeDisconnect(client: Ssh2SftpClient): Promise<void> {
   try { await client.end(); } catch { /* ignore disconnect errors */ }
 }
 
-type FileEntry = { name: string; type: string; size: number; modifiedDate: string };
+const bits = (rights: string) => (rights.includes("r") ? 4 : 0) + (rights.includes("w") ? 2 : 0) + (rights.includes("x") ? 1 : 0);
+const missing = (error: unknown) => {
+  const code = (error as { code?: unknown }).code;
+  return code === 2 || code === "ENOENT";
+};
 
-export class SftpClient {
+/** Rejects `expired` after `ms` without a call to `touch`. */
+function idleTimer(ms: number) {
+  let timer: NodeJS.Timeout | undefined;
+  let reject: (error: Error) => void = () => {};
+  const expired = new Promise<never>((_resolve, r) => (reject = r));
+  expired.catch(() => {});
+  const touch = () => {
+    clearTimeout(timer);
+    if (ms) timer = setTimeout(() => reject(new SafeError(`the server did not respond within ${ms / 1000} s (FTP_TIMEOUT_MS)`)), ms);
+  };
+  return { expired, touch, stop: () => clearTimeout(timer) };
+}
+
+function sftpSession(client: Ssh2SftpClient, touch: () => void): Session {
+  const step = async <T>(promise: Promise<T>): Promise<T> => {
+    touch();
+    const result = await promise;
+    touch();
+    return result;
+  };
+  /** Pass data through while counting it as progress. */
+  const progress = () => new PassThrough().on("data", touch);
+
+  const session: Session = {
+    async list(dir) {
+      const list = await step(client.list(dir));
+      return list.map((item): Entry => ({
+        name: item.name,
+        type: item.type === "d" ? "directory" : item.type === "-" ? "file" : item.type === "l" ? "symlink" : "other",
+        size: item.size,
+        modifiedDate: new Date(item.modifyTime).toISOString(),
+        mode: bits(item.rights.user) * 64 + bits(item.rights.group) * 8 + bits(item.rights.other),
+      }));
+    },
+    async size(remotePath) {
+      try {
+        return (await step(client.stat(remotePath))).size;
+      } catch (error) {
+        if (missing(error)) return null;
+        throw error;
+      }
+    },
+    async download(remotePath, to: Writable) {
+      const through = progress();
+      const done = new Promise<void>((resolve, reject) => {
+        to.once("finish", resolve).once("error", reject);
+        through.once("error", reject);
+      });
+      through.pipe(to);
+      await step(Promise.all([client.get(remotePath, through), done]));
+    },
+    async upload(from: Readable, remotePath) {
+      const through = progress();
+      from.once("error", (error) => through.destroy(error));
+      await step(client.put(from.pipe(through), remotePath));
+    },
+    async append(data, remotePath) { await step(client.append(data, remotePath)); },
+    async makeDirectory(remotePath) { await step(client.mkdir(remotePath, true)); },
+    async remove(remotePath) { await step(client.delete(remotePath)); },
+    async removeEmptyDirectory(remotePath) { await step(client.rmdir(remotePath, false)); },
+    // Walked here, not by the library, so a symbolic link is removed and never followed.
+    async removeTree(remotePath) {
+      for (const entry of await session.list(remotePath)) {
+        const child = path.posix.join(remotePath, entry.name);
+        if (entry.type === "directory") await session.removeTree(child);
+        else await session.remove(child);
+      }
+      await session.removeEmptyDirectory(remotePath);
+    },
+    async rename(from, to) { await step(client.rename(from, to)); },
+    // The OpenSSH extension is atomic; plain SFTP rename refuses to overwrite.
+    async replace(from, to) { await step(client.posixRename(from, to)); },
+    async chmod(remotePath, mode) { await step(client.chmod(remotePath, mode)); },
+  };
+  return session;
+}
+
+export class SftpClient implements Connector {
   private config: SftpConfig;
-  private tempDir: string;
   private privateKeyPromise: Promise<Buffer | undefined> | undefined;
 
   constructor(config: SftpConfig) {
     this.config = config;
-    this.tempDir = path.join(os.tmpdir(), "mcp-ftp-temp");
-    if (!fs.existsSync(this.tempDir)) fs.mkdirSync(this.tempDir, { recursive: true });
   }
 
   // Resolve key from explicit path or 1Password reference first, then fall
@@ -97,12 +179,6 @@ export class SftpClient {
       username: this.config.user,
     };
 
-    if (this.config.hostKeySha256) {
-      const expected = this.config.hostKeySha256;
-      clientOptions.hostHash = "sha256";
-      clientOptions.hostVerifier = (hash: string) => Buffer.from(hash, "hex").toString("base64").replace(/=+$/, "") === expected.replace(/=+$/, "");
-    }
-
     if (privateKey) {
       clientOptions.privateKey = privateKey;
       if (this.config.passphrase) clientOptions.passphrase = this.config.passphrase;
@@ -113,134 +189,52 @@ export class SftpClient {
     return clientOptions;
   }
 
-  async listDirectory(remotePath: string): Promise<FileEntry[]> {
-    const client = new Ssh2SftpClient();
+  // Connect, run one operation, disconnect. The host key is checked before any credential is sent.
+  async run<T>(action: string, operation: (session: Session) => Promise<T>): Promise<T> {
+    let options: Record<string, unknown>;
     try {
-      await client.connect(await this.buildClientOptions());
-      const list = await client.list(remotePath);
-      return list.map((item) => ({
-        name: item.name,
-        type: item.type === "d" ? "directory" : item.type === "-" ? "file" : item.type === "l" ? "symlink" : "other",
-        size: item.size,
-        modifiedDate: new Date(item.modifyTime).toISOString(),
-      }));
-    } finally {
-      await safeDisconnect(client);
+      options = await this.buildClientOptions();
+    } catch (error) {
+      // Key and 1Password problems are local configuration errors; their message is the fix.
+      throw new SafeError(`Failed to ${action}: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }
 
-  async downloadFile(remotePath: string): Promise<{ content: string; encoding: FileEncoding }> {
+    const expected = this.config.hostKeySha256?.replace(/=+$/, "");
+    let rejected: string | undefined;
+    options.hostVerifier = (key: Buffer) => {
+      const actual = fingerprintOf(key);
+      if (expected ? actual === expected : this.config.allowUnknownHostKey) return true;
+      rejected = actual;
+      return false;
+    };
+
+    const timeout = this.config.timeoutMs ?? 0;
+    if (timeout) options.readyTimeout = timeout;
+
     const client = new Ssh2SftpClient();
-    const tempFilePath = path.join(this.tempDir, `download-${randomUUID()}-${path.basename(remotePath)}`);
+    const idle = idleTimer(timeout);
+    let timedOut = false;
     try {
-      await client.connect(await this.buildClientOptions());
-      await client.fastGet(remotePath, tempFilePath);
-      // Read as raw bytes; only decode as utf8 when the content actually is valid utf8,
-      // otherwise fall back to base64 so binary files survive the round trip
-      const buffer = fs.readFileSync(tempFilePath);
-      if (isUtf8(buffer)) {
-        return { content: buffer.toString("utf8"), encoding: "utf8" };
+      await client.connect(options);
+      idle.touch();
+      return await Promise.race([
+        operation(sftpSession(client, idle.touch)),
+        idle.expired.catch((error) => { timedOut = true; throw error; }),
+      ]);
+    } catch (error) {
+      if (rejected) {
+        throw failure(action, new SafeError(
+          expected
+            ? `the server's host key does not match FTP_HOST_KEY_SHA256 (it presented SHA256:${rejected}). Nothing was sent.`
+            : `FTP_HOST_KEY_SHA256 is not set. The server presented SHA256:${rejected}. Confirm it with your host, then set it. Nothing was sent.`,
+        ));
       }
-      return { content: buffer.toString("base64"), encoding: "base64" };
+      throw failure(action, error);
     } finally {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-      await safeDisconnect(client);
-    }
-  }
-
-  async uploadFile(remotePath: string, content: string, encoding: FileEncoding = "utf8"): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    const tempFilePath = path.join(this.tempDir, `upload-${randomUUID()}-${path.basename(remotePath)}`);
-    try {
-      fs.writeFileSync(tempFilePath, Buffer.from(content, encoding));
-      await client.connect(await this.buildClientOptions());
-      await client.fastPut(tempFilePath, remotePath);
-      return true;
-    } finally {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-      await safeDisconnect(client);
-    }
-  }
-
-  /** Upload from an already-open local stream. Returns the remote size from stat. */
-  async uploadLocalStream(source: Readable, remotePath: string): Promise<number | null> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.put(source, remotePath);
-      try {
-        return (await client.stat(remotePath)).size;
-      } catch {
-        return null;
-      }
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  /** Download into a caller-owned writable stream (the caller opened the destination file exclusively). */
-  async downloadToStream(remotePath: string, destination: Writable): Promise<void> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.get(remotePath, destination);
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  async createDirectory(remotePath: string): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.mkdir(remotePath, true);
-      return true;
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  async deleteFile(remotePath: string): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.delete(remotePath);
-      return true;
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  async deleteDirectory(remotePath: string): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.rmdir(remotePath, true);
-      return true;
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  async appendFile(remotePath: string, content: string, encoding: FileEncoding = "utf8"): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.append(Buffer.from(content, encoding), remotePath);
-      return true;
-    } finally {
-      await safeDisconnect(client);
-    }
-  }
-
-  async rename(fromPath: string, toPath: string): Promise<boolean> {
-    const client = new Ssh2SftpClient();
-    try {
-      await client.connect(await this.buildClientOptions());
-      await client.rename(fromPath, toPath);
-      return true;
-    } finally {
-      await safeDisconnect(client);
+      idle.stop();
+      // A silent server would also stall a polite goodbye.
+      if (timedOut) (client as unknown as { client: { destroy(): void } }).client.destroy();
+      else await safeDisconnect(client);
     }
   }
 }

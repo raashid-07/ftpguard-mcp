@@ -107,6 +107,16 @@ const outputSchemas: Record<string, Record<string, unknown>> = {
     },
     required: ["remotePath", "localPath", "bytes", "sha256"],
   },
+  "list-backups": {
+    type: "object",
+    properties: { backups: { type: "array", items: { type: "object" } } },
+    required: ["backups"],
+  },
+  "restore-backup": {
+    type: "object",
+    properties: { remotePath: { type: "string" }, action: { type: "string" } },
+    required: ["remotePath", "action"],
+  },
   "append-file": {
     type: "object",
     properties: {

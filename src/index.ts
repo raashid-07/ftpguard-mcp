@@ -7,24 +7,12 @@ import { SftpClient, SftpConfig } from "./sftp-client.js";
 import { decrypt } from "./crypto.js";
 import { ConnectionType } from "./connection-type.js";
 import { loadEncryptionKey } from "./keychain.js";
+import { parseBoolean, parseBytes, parseRemoteRoot } from "./guard.js";
+import { Operations } from "./operations.js";
+import { BackupStore } from "./backups.js";
 import * as fs from "fs";
 import { parseLocalRoots, resolveReadable, resolveWritable, openReadable, createTempFile, commitTemp, sha256Fd } from "./local-files.js";
 import * as path from "path";
-import { finished } from "stream/promises";
-
-function resolveSecure(raw: string | undefined): boolean {
-  const v = raw?.trim().toLowerCase();
-  if (v === "true" || v === "1" || v === "yes") return true;
-  if (v === "false" || v === "0" || v === "no" || v === undefined) return false;
-  throw new Error(`Invalid value for FTP_SECURE: "${raw}". Expected one of: true/false, 1/0, yes/no.`);
-}
-
-function resolveTlsRejectUnauthorized(raw: string | undefined): boolean {
-  const v = raw?.trim().toLowerCase();
-  if (v === "true" || v === "1" || v === "yes" || v === undefined) return true;
-  if (v === "false" || v === "0" || v === "no") return false;
-  throw new Error(`Invalid value for FTP_TLS_REJECT_UNAUTHORIZED: "${raw}". Expected one of: true/false, 1/0, yes/no.`);
-}
 
 function resolveProtocol(raw: string | undefined): ConnectionType {
   const v = raw?.trim().toLowerCase();
@@ -36,17 +24,28 @@ function resolveProtocol(raw: string | undefined): ConnectionType {
   );
 }
 
-// Client initialized inside main() so decryption/config errors are caught gracefully
-type AnyFtpClient = FtpClient | SftpClient;
-let ftpClient: AnyFtpClient;
+// Created in main(), so configuration errors are reported cleanly.
+let operations: Operations;
 // Local directories that upload-local-file / download-to-local may use (FTP_LOCAL_ROOTS); empty disables them.
 let localRoots: string[] = [];
 
 // Create server instance
 const server = new McpServer({
-  name: "mcp-server-ftp",
-  version: "1.4.1",
+  name: "ftpguard-mcp",
+  version: "0.1.0",
 });
+
+// Tools that change the server. FTP_READ_ONLY removes them all.
+const WRITE_TOOLS = [
+  "upload-file", "upload-local-file", "create-directory", "delete-file",
+  "delete-directory", "rename-file", "edit-file", "append-file", "restore-backup",
+];
+const registeredTools = new Map<string, { remove(): void }>();
+const registerTool: McpServer["registerTool"] = ((name: string, config: never, handler: never) => {
+  const tool = server.registerTool(name, config, handler);
+  registeredTools.set(name, tool);
+  return tool;
+}) as McpServer["registerTool"];
 
 // The MCP SDK dispatches tool calls concurrently, but concurrent FTP operations
 // race each other (read-modify-write edits can silently lose updates, and many
@@ -77,19 +76,19 @@ function errorResult(prefix: string, error: unknown) {
 }
 
 // Register list-directory tool
-server.registerTool(
+registerTool(
   "list-directory",
   {
     title: "List Directory",
-    description: "List contents of an FTP directory",
+    description: "List contents of a remote directory",
     inputSchema: {
-      remotePath: z.string().describe("Path of the directory on the FTP server"),
+      remotePath: z.string().describe("Path of the directory on the FTP or SFTP server"),
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   serialized(async ({ remotePath }) => {
     try {
-      const listing = await ftpClient.listDirectory(remotePath);
+      const listing = await operations.list(remotePath);
 
       // Format the output
       const formatted = listing.map((item) =>
@@ -109,7 +108,7 @@ server.registerTool(
         ],
         structuredContent: {
           path: remotePath,
-          entries: listing,
+          entries: listing.map(({ mode, ...entry }) => entry),
           totalCount: listing.length,
           directoryCount,
           fileCount,
@@ -122,19 +121,19 @@ server.registerTool(
 );
 
 // Register download-file tool
-server.registerTool(
+registerTool(
   "download-file",
   {
     title: "Download File",
-    description: "Download a file from the FTP server. Text files are returned as-is; binary files are returned base64-encoded.",
+    description: "Download a file from the FTP or SFTP server. Text files are returned as-is; binary files are returned base64-encoded.",
     inputSchema: {
-      remotePath: z.string().describe("Path of the file on the FTP server"),
+      remotePath: z.string().describe("Path of the file on the FTP or SFTP server"),
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   serialized(async ({ remotePath }) => {
     try {
-      const { content, encoding } = await ftpClient.downloadFile(remotePath);
+      const { content, encoding } = await operations.download(remotePath);
 
       const header = encoding === "base64"
         ? `File content of ${remotePath} (binary, base64-encoded):`
@@ -156,32 +155,26 @@ server.registerTool(
 );
 
 // Register upload-file tool
-server.registerTool(
+registerTool(
   "upload-file",
   {
     title: "Upload File",
-    description: "Upload a file to the FTP server. Pass encoding \"base64\" to upload binary content.",
+    description: "Upload a file to the FTP or SFTP server. Pass encoding \"base64\" to upload binary content.",
     inputSchema: {
-      remotePath: z.string().describe("Destination path on the FTP server"),
+      remotePath: z.string().describe("Destination path on the FTP or SFTP server"),
       content: z.string().describe("Content to upload to the file"),
       encoding: z.enum(["utf8", "base64"]).optional().describe("Encoding of the provided content (default: utf8)"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
-  serialized(async ({ remotePath, content, encoding }) => {
+  serialized(async ({ remotePath, content, encoding, dryRun }) => {
     try {
-      const enc = encoding ?? "utf8";
-      await ftpClient.uploadFile(remotePath, content, enc);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `File successfully uploaded to ${remotePath}`
-          }
-        ],
-        structuredContent: { remotePath, bytesWritten: Buffer.byteLength(content, enc) },
-      };
+      const data = Buffer.from(content, encoding ?? "utf8");
+      const change = await operations.upload(remotePath, data, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would upload ${formatSize(data.length)} to ${remotePath}` : `File successfully uploaded to ${remotePath}`,
+        change, { remotePath, bytesWritten: change.dryRun ? 0 : data.length });
     } catch (error) {
       return errorResult("Error uploading file", error);
     }
@@ -189,43 +182,42 @@ server.registerTool(
 );
 
 // Register upload-local-file tool
-server.registerTool(
+registerTool(
   "upload-local-file",
   {
     title: "Upload Local File",
-    description: "Upload a file from this computer to the FTP server by path, streamed, so file size is not limited by the request. Only files inside the directories listed in FTP_LOCAL_ROOTS can be uploaded.",
+    description: "Upload a file from this computer to the FTP or SFTP server by path, streamed, so file size is not limited by the request. Only files inside the directories listed in FTP_LOCAL_ROOTS can be uploaded.",
     inputSchema: {
       localPath: z.string().describe("Path of the local file (inside an FTP_LOCAL_ROOTS directory)"),
-      remotePath: z.string().describe("Destination path on the FTP server"),
+      remotePath: z.string().describe("Destination path on the FTP or SFTP server"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
-  serialized(async ({ localPath, remotePath }) => {
+  serialized(async ({ localPath, remotePath, dryRun }) => {
     try {
       const source = resolveReadable(localPath, localRoots);
       // Read through one descriptor opened (without following links) after the check,
       // so the file can't be swapped between the check and the transfer.
       const { fd, size: bytes } = openReadable(source);
       let sha256: string;
-      let remoteSize: number | null;
+      let change;
       try {
         sha256 = await sha256Fd(fd);
-        remoteSize = await ftpClient.uploadLocalStream(fs.createReadStream("", { fd, start: 0, autoClose: false }), remotePath);
+        change = await operations.uploadStream(
+          remotePath, () => fs.createReadStream("", { fd, start: 0, autoClose: false }), bytes, dryRun);
       } finally {
         fs.closeSync(fd);
       }
+      const { remoteSize } = change;
       if (remoteSize !== null && remoteSize !== bytes) {
         throw new Error(`size mismatch after upload: local ${bytes} bytes, remote ${remoteSize} bytes`);
       }
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Uploaded ${source} (${formatSize(bytes)}) to ${remotePath}${remoteSize === null ? " (the server did not report the remote size)" : "; remote size matches"}. SHA-256 ${sha256}`
-          }
-        ],
-        structuredContent: { localPath: source, remotePath, bytesWritten: bytes, remoteSize, sha256 },
-      };
+      return changed(
+        change.dryRun
+          ? `Dry run: would upload ${source} (${formatSize(bytes)}) to ${remotePath}`
+          : `Uploaded ${source} (${formatSize(bytes)}) to ${remotePath}${remoteSize === null ? " (the server did not report the remote size)" : "; remote size matches"}. SHA-256 ${sha256}`,
+        change, { localPath: source, remotePath, bytesWritten: change.dryRun ? 0 : bytes, remoteSize, sha256 });
     } catch (error) {
       return errorResult("Error uploading local file", error);
     }
@@ -233,13 +225,13 @@ server.registerTool(
 );
 
 // Register download-to-local tool
-server.registerTool(
+registerTool(
   "download-to-local",
   {
     title: "Download To Local File",
-    description: "Download a file from the FTP server straight to a path on this computer, streamed, without returning its contents. Only paths inside the directories listed in FTP_LOCAL_ROOTS can be written.",
+    description: "Download a file from the FTP or SFTP server straight to a path on this computer, streamed, without returning its contents. Only paths inside the directories listed in FTP_LOCAL_ROOTS can be written.",
     inputSchema: {
-      remotePath: z.string().describe("Path of the file on the FTP server"),
+      remotePath: z.string().describe("Path of the file on the FTP or SFTP server"),
       localPath: z.string().describe("Destination path on this computer (inside an FTP_LOCAL_ROOTS directory; the folder must exist)"),
       overwrite: z.boolean().optional().describe("Replace an existing local file (default: false)"),
     },
@@ -255,9 +247,7 @@ server.registerTool(
       let bytes: number;
       let sha256: string;
       try {
-        const out = fs.createWriteStream("", { fd: tmp.fd, autoClose: false });
-        await ftpClient.downloadToStream(remotePath, out);
-        if (!out.writableFinished) await finished(out);
+        await operations.downloadInto(remotePath, tmp.fd);
         fs.fsyncSync(tmp.fd);
         bytes = fs.fstatSync(tmp.fd).size;
         sha256 = await sha256Fd(tmp.fd);
@@ -287,29 +277,23 @@ server.registerTool(
 );
 
 // Register create-directory tool
-server.registerTool(
+registerTool(
   "create-directory",
   {
     title: "Create Directory",
-    description: "Create a new directory on the FTP server",
+    description: "Create a new directory on the FTP or SFTP server",
     inputSchema: {
       remotePath: z.string().describe("Path of the directory to create"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  serialized(async ({ remotePath }) => {
+  serialized(async ({ remotePath, dryRun }) => {
     try {
-      await ftpClient.createDirectory(remotePath);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Directory successfully created at ${remotePath}`
-          }
-        ],
-        structuredContent: { remotePath, created: true },
-      };
+      const change = await operations.createDirectory(remotePath, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would create ${remotePath}` : `Directory successfully created at ${remotePath}`,
+        change, { remotePath, created: !change.dryRun });
     } catch (error) {
       return errorResult("Error creating directory", error);
     }
@@ -317,29 +301,23 @@ server.registerTool(
 );
 
 // Register delete-file tool
-server.registerTool(
+registerTool(
   "delete-file",
   {
     title: "Delete File",
-    description: "Delete a file from the FTP server",
+    description: "Delete a file from the FTP or SFTP server",
     inputSchema: {
       remotePath: z.string().describe("Path of the file to delete"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
-  serialized(async ({ remotePath }) => {
+  serialized(async ({ remotePath, dryRun }) => {
     try {
-      await ftpClient.deleteFile(remotePath);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `File successfully deleted from ${remotePath}`
-          }
-        ],
-        structuredContent: { remotePath, deleted: true },
-      };
+      const change = await operations.deleteFile(remotePath, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would delete ${remotePath}` : `File successfully deleted from ${remotePath}`,
+        change, { remotePath, deleted: !change.dryRun });
     } catch (error) {
       return errorResult("Error deleting file", error);
     }
@@ -347,29 +325,24 @@ server.registerTool(
 );
 
 // Register delete-directory tool
-server.registerTool(
+registerTool(
   "delete-directory",
   {
     title: "Delete Directory",
-    description: "Delete a directory from the FTP server",
+    description: "Delete an empty directory. Deleting a directory with contents needs recursive: true and the server setting FTP_ALLOW_RECURSIVE_DELETE=true.",
     inputSchema: {
       remotePath: z.string().describe("Path of the directory to delete"),
+      recursive: z.boolean().optional().describe("Also delete everything inside (default: false; disabled unless the server allows it)"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
-  serialized(async ({ remotePath }) => {
+  serialized(async ({ remotePath, recursive, dryRun }) => {
     try {
-      await ftpClient.deleteDirectory(remotePath);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Directory successfully deleted from ${remotePath}`
-          }
-        ],
-        structuredContent: { remotePath, deleted: true },
-      };
+      const change = await operations.deleteDirectory(remotePath, recursive ?? false, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would delete ${remotePath}` : `Directory successfully deleted from ${remotePath}`,
+        change, { remotePath, deleted: !change.dryRun });
     } catch (error) {
       return errorResult("Error deleting directory", error);
     }
@@ -377,30 +350,24 @@ server.registerTool(
 );
 
 // Register rename-file tool
-server.registerTool(
+registerTool(
   "rename-file",
   {
     title: "Rename / Move",
-    description: "Rename or move a file or directory on the FTP server",
+    description: "Rename or move a file or directory on the FTP or SFTP server",
     inputSchema: {
       fromPath: z.string().describe("Current path of the file or directory"),
       toPath: z.string().describe("New path for the file or directory"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
-  serialized(async ({ fromPath, toPath }) => {
+  serialized(async ({ fromPath, toPath, dryRun }) => {
     try {
-      await ftpClient.rename(fromPath, toPath);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Successfully renamed ${fromPath} to ${toPath}`
-          }
-        ],
-        structuredContent: { fromPath, toPath, renamed: true },
-      };
+      const change = await operations.rename(fromPath, toPath, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would rename ${fromPath} to ${toPath}` : `Successfully renamed ${fromPath} to ${toPath}`,
+        change, { fromPath, toPath, renamed: !change.dryRun });
     } catch (error) {
       return errorResult("Error renaming", error);
     }
@@ -408,63 +375,29 @@ server.registerTool(
 );
 
 // Register edit-file tool
-server.registerTool(
+registerTool(
   "edit-file",
   {
     title: "Edit File",
-    description: "Edit a text file on the FTP server by replacing an exact string, without re-uploading the whole file content. oldText must match exactly (including whitespace) and be unique in the file unless replaceAll is set.",
+    description: "Edit a text file on the FTP or SFTP server by replacing an exact string, without re-uploading the whole file content. oldText must match exactly (including whitespace) and be unique in the file unless replaceAll is set.",
     inputSchema: {
-      remotePath: z.string().describe("Path of the file on the FTP server"),
+      remotePath: z.string().describe("Path of the file on the FTP or SFTP server"),
       oldText: z.string().describe("Exact text to find in the file"),
       newText: z.string().describe("Text to replace it with"),
       replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring oldText to be unique (default: false)"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
-  serialized(async ({ remotePath, oldText, newText, replaceAll }) => {
+  serialized(async ({ remotePath, oldText, newText, replaceAll, dryRun }) => {
     try {
-      if (oldText === "") {
-        return errorResult("Error editing file", new Error("oldText must not be empty"));
-      }
-      if (oldText === newText) {
-        return errorResult("Error editing file", new Error("oldText and newText are identical; nothing to change"));
-      }
-
-      const { content, encoding } = await ftpClient.downloadFile(remotePath);
-      if (encoding === "base64") {
-        return errorResult(
-          "Error editing file",
-          new Error(`${remotePath} is a binary file and cannot be text-edited. Use download-file/upload-file with base64 encoding instead.`)
-        );
-      }
-
-      const occurrences = content.split(oldText).length - 1;
-      if (occurrences === 0) {
-        return errorResult(
-          "Error editing file",
-          new Error(`oldText not found in ${remotePath}. It must match the file content exactly, including whitespace and line breaks.`)
-        );
-      }
-      if (occurrences > 1 && !replaceAll) {
-        return errorResult(
-          "Error editing file",
-          new Error(`oldText matches ${occurrences} places in ${remotePath}. Include more surrounding context to make it unique, or set replaceAll to true.`)
-        );
-      }
-
-      const updated = replaceAll ? content.split(oldText).join(newText) : content.replace(oldText, newText);
-      await ftpClient.uploadFile(remotePath, updated, "utf8");
-      const fileSize = Buffer.byteLength(updated, "utf8");
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Successfully edited ${remotePath}: replaced ${occurrences} occurrence${occurrences === 1 ? "" : "s"} (file is now ${formatSize(fileSize)})`
-          }
-        ],
-        structuredContent: { remotePath, replacements: occurrences, fileSize },
-      };
+      const { replacements, fileSize, ...change } = await operations.edit(remotePath, oldText, newText, replaceAll, dryRun);
+      const count = `${replacements} occurrence${replacements === 1 ? "" : "s"}`;
+      return changed(
+        change.dryRun
+          ? `Dry run: would replace ${count} in ${remotePath} (file would be ${formatSize(fileSize)})`
+          : `Successfully edited ${remotePath}: replaced ${count} (file is now ${formatSize(fileSize)})`,
+        change, { remotePath, replacements, fileSize });
     } catch (error) {
       return errorResult("Error editing file", error);
     }
@@ -472,38 +405,96 @@ server.registerTool(
 );
 
 // Register append-file tool
-server.registerTool(
+registerTool(
   "append-file",
   {
     title: "Append to File",
-    description: "Append content to the end of a file on the FTP server (creates the file if it does not exist). Pass encoding \"base64\" for binary content.",
+    description: "Append content to the end of a file on the FTP or SFTP server (creates the file if it does not exist). Pass encoding \"base64\" for binary content.",
     inputSchema: {
-      remotePath: z.string().describe("Path of the file on the FTP server"),
+      remotePath: z.string().describe("Path of the file on the FTP or SFTP server"),
       content: z.string().describe("Content to append to the file"),
       encoding: z.enum(["utf8", "base64"]).optional().describe("Encoding of the provided content (default: utf8)"),
+      dryRun: z.boolean().optional().describe("Check and report what would happen without changing anything"),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
-  serialized(async ({ remotePath, content, encoding }) => {
+  serialized(async ({ remotePath, content, encoding, dryRun }) => {
     try {
-      const enc = encoding ?? "utf8";
-      await ftpClient.appendFile(remotePath, content, enc);
-      const appendedBytes = Buffer.byteLength(content, enc);
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Successfully appended ${formatSize(appendedBytes)} to ${remotePath}`
-          }
-        ],
-        structuredContent: { remotePath, appendedBytes },
-      };
+      const data = Buffer.from(content, encoding ?? "utf8");
+      const change = await operations.append(remotePath, data, dryRun);
+      return changed(
+        change.dryRun ? `Dry run: would append ${formatSize(data.length)} to ${remotePath}` : `Successfully appended ${formatSize(data.length)} to ${remotePath}`,
+        change, { remotePath, appendedBytes: change.dryRun ? 0 : data.length });
     } catch (error) {
       return errorResult("Error appending to file", error);
     }
   })
 );
+
+/** Only offered when FTP_BACKUP_DIR is set. */
+function registerBackupTools() {
+  registerTool(
+    "list-backups",
+    {
+      title: "List Backups",
+      description: "List the copies saved before files were changed, newest first.",
+      inputSchema: {
+        remotePath: z.string().optional().describe("Only backups of this remote file"),
+        limit: z.number().int().min(1).max(200).optional().describe("Most records to return (default: 20)"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    serialized(async ({ remotePath, limit }) => {
+      try {
+        const backups = operations.listBackups(remotePath, limit);
+        const lines = backups.map((b) =>
+          `${b.id}  ${b.operation}  ${b.remotePath}  ${b.existed ? formatSize(b.size) : "(did not exist)"}`);
+        return {
+          content: [{ type: "text" as const, text: lines.join("\n") || "No backups." }],
+          structuredContent: { backups },
+        };
+      } catch (error) {
+        return errorResult("Error listing backups", error);
+      }
+    })
+  );
+
+  registerTool(
+    "restore-backup",
+    {
+      title: "Restore Backup",
+      description: "Put a file back as it was before a change, using a backup id from list-backups. The replaced version is backed up first.",
+      inputSchema: {
+        backupId: z.string().describe("Backup id"),
+        dryRun: z.boolean().optional().describe("Report what would happen without changing anything"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    serialized(async ({ backupId, dryRun }) => {
+      try {
+        const { remotePath, action, ...change } = await operations.restore(backupId, dryRun);
+        const text = action === "nothing"
+          ? `${remotePath} does not exist, which is how it was before; nothing to do`
+          : `${change.dryRun ? "Dry run: would have " : ""}${action} ${remotePath}`;
+        return changed(text, change, { remotePath, action });
+      } catch (error) {
+        return errorResult("Error restoring backup", error);
+      }
+    })
+  );
+}
+
+/** A write tool's reply, with the backup id and dry-run flag when they apply. */
+function changed(text: string, change: { dryRun: boolean; backupId?: string }, data: Record<string, unknown>) {
+  return {
+    content: [{ type: "text" as const, text: change.backupId ? `${text}. Backup id: ${change.backupId}` : text }],
+    structuredContent: {
+      ...data,
+      ...(change.dryRun ? { dryRun: true } : {}),
+      ...(change.backupId ? { backupId: change.backupId } : {}),
+    },
+  };
+}
 
 // Helper function to format file sizes
 function formatSize(bytes: number): string {
@@ -512,6 +503,9 @@ function formatSize(bytes: number): string {
   else if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
   else return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
+
+const overlaps = (a: string, b: string) => [path.relative(a, b), path.relative(b, a)]
+  .some((rel) => rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)));
 
 // Initialize and run the server
 async function main() {
@@ -522,35 +516,46 @@ async function main() {
     const host = process.env.FTP_HOST || "localhost";
     const user = decrypt(process.env.FTP_USER || "anonymous");
     const password = decrypt(process.env.FTP_PASSWORD || "");
-    const rejectUnauthorized = resolveTlsRejectUnauthorized(process.env.FTP_TLS_REJECT_UNAUTHORIZED);
-    if (!rejectUnauthorized && (protocol !== ConnectionType.FTP || !resolveSecure(process.env.FTP_SECURE))) {
+    const rejectUnauthorized = parseBoolean("FTP_TLS_REJECT_UNAUTHORIZED", process.env.FTP_TLS_REJECT_UNAUTHORIZED, true);
+    if (!rejectUnauthorized && (protocol !== ConnectionType.FTP || !parseBoolean("FTP_SECURE", process.env.FTP_SECURE, false))) {
       throw new Error("FTP_TLS_REJECT_UNAUTHORIZED=false requires FTP_PROTOCOL=ftp and FTP_SECURE=true.");
     }
 
     localRoots = parseLocalRoots(process.env.FTP_LOCAL_ROOTS);
+    const timeoutMs = parseBytes("FTP_TIMEOUT_MS", process.env.FTP_TIMEOUT_MS, 30_000);
+    const port = parseInt(process.env.FTP_PORT || (protocol === ConnectionType.SFTP ? "22" : "21"), 10);
 
-    if (protocol === ConnectionType.SFTP) {
-      const passphrase = decrypt(process.env.FTP_PASSPHRASE || "");
-      const sftpConfig: SftpConfig = {
-        host,
-        port: parseInt(process.env.FTP_PORT || "22", 10),
-        user,
-        password,
-        passphrase,
-        privateKeyPath: process.env.FTP_PRIVATE_KEY_PATH || "",
-        hostKeySha256: (process.env.FTP_HOST_KEY_SHA256 || "").replace(/^SHA256:/, "") || undefined,
-      };
-      ftpClient = new SftpClient(sftpConfig);
-    } else {
-      const ftpConfig: FtpConfig = {
-        host,
-        port: parseInt(process.env.FTP_PORT || "21", 10),
-        user,
-        password,
-        secure: resolveSecure(process.env.FTP_SECURE),
-        rejectUnauthorized,
-      };
-      ftpClient = new FtpClient(ftpConfig);
+    const connector = protocol === ConnectionType.SFTP
+      ? new SftpClient({
+          host, port, user, password, timeoutMs,
+          passphrase: decrypt(process.env.FTP_PASSPHRASE || ""),
+          privateKeyPath: process.env.FTP_PRIVATE_KEY_PATH || "",
+          hostKeySha256: (process.env.FTP_HOST_KEY_SHA256 || "").trim().replace(/^SHA256:/, "") || undefined,
+          allowUnknownHostKey: parseBoolean("FTP_ALLOW_UNKNOWN_HOST_KEY", process.env.FTP_ALLOW_UNKNOWN_HOST_KEY, false),
+        })
+      : new FtpClient({
+          host, port, user, password, timeoutMs, rejectUnauthorized,
+          secure: parseBoolean("FTP_SECURE", process.env.FTP_SECURE, false),
+        });
+
+    const backupDir = process.env.FTP_BACKUP_DIR?.trim();
+    const backups = backupDir ? new BackupStore(backupDir, `${protocol}://${user}@${host}:${port}`) : undefined;
+    if (backups && localRoots.some((root) => overlaps(root, backups.directory))) {
+      throw new Error("FTP_BACKUP_DIR must not be inside, or contain, an FTP_LOCAL_ROOTS folder.");
+    }
+
+    operations = new Operations(connector, {
+      root: parseRemoteRoot(process.env.FTP_ROOT),
+      allowRecursiveDelete: parseBoolean("FTP_ALLOW_RECURSIVE_DELETE", process.env.FTP_ALLOW_RECURSIVE_DELETE, false),
+      atomicWrites: parseBoolean("FTP_ATOMIC_WRITES", process.env.FTP_ATOMIC_WRITES, false),
+      dryRun: parseBoolean("FTP_DRY_RUN", process.env.FTP_DRY_RUN, false),
+      maxInlineBytes: parseBytes("FTP_MAX_INLINE_BYTES", process.env.FTP_MAX_INLINE_BYTES, 10 * 1024 * 1024),
+      maxTransferBytes: parseBytes("FTP_MAX_TRANSFER_BYTES", process.env.FTP_MAX_TRANSFER_BYTES, 0),
+      backups,
+    });
+    if (backups) registerBackupTools();
+    if (parseBoolean("FTP_READ_ONLY", process.env.FTP_READ_ONLY, false)) {
+      for (const name of WRITE_TOOLS) registeredTools.get(name)?.remove();
     }
   } catch (error) {
     console.error(
@@ -561,7 +566,7 @@ async function main() {
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("FTP MCP Server running on stdio");
+  console.error("ftpguard-mcp running on stdio");
 }
 
 main().catch((error) => {

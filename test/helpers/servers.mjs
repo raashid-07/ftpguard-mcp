@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 
 const require = createRequire(import.meta.url);
 const { FtpSrv, FileSystem } = require("ftp-srv");
@@ -41,7 +42,10 @@ export async function startFtp(root, { gate } = {}) {
   return { protocol: "ftp", port: server.server.address().port, close: () => server.close() };
 }
 
-export async function startSftp(root, { gate } = {}) {
+// A real OpenSSH SFTP subsystem, where one is installed: it supports the atomic rename extension.
+export const OPENSSH_SFTP = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server"].find((p) => fs.existsSync(p));
+
+export async function startSftp(root, { gate, openssh } = {}) {
   const hostKey = utils.generateKeyPairSync("ed25519").private;
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
     client.on("error", () => {});
@@ -51,7 +55,15 @@ export async function startSftp(root, { gate } = {}) {
     });
     client.on("ready", () => {
       client.on("session", (accept) => {
-        accept().on("sftp", (acceptSftp) => serveSftp(acceptSftp(), root, gate));
+        const session = accept();
+        if (!openssh) return session.on("sftp", (acceptSftp) => serveSftp(acceptSftp(), root, gate));
+        session.on("subsystem", (acceptSubsystem) => {
+          const channel = acceptSubsystem();
+          const child = spawn(OPENSSH_SFTP, [], { cwd: root });
+          channel.pipe(child.stdin);
+          child.stdout.pipe(channel);
+          channel.on("close", () => child.kill());
+        });
       });
     });
   });
@@ -188,6 +200,13 @@ function serveSftp(sftp, root, gate) {
     const p = local(filename);
     if (!p) return fail(reqid);
     fs.mkdir(p, { recursive: true }, (err) => (err ? fail(reqid, err) : sftp.status(reqid, STATUS_CODE.OK)));
+  });
+  // Like plain SFTP rename: never overwrites.
+  sftp.on("RENAME", (reqid, from, to) => {
+    const a = local(from);
+    const b = local(to);
+    if (!a || !b || fs.existsSync(b)) return fail(reqid);
+    fs.rename(a, b, (err) => (err ? fail(reqid, err) : sftp.status(reqid, STATUS_CODE.OK)));
   });
   sftp.on("REMOVE", (reqid, filename) => {
     const p = local(filename);
