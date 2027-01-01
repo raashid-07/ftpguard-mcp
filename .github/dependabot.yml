@@ -11,7 +11,7 @@ updates:
           - minor
           - patch
     ignore:
-      # engines.node is >=18.14, so the Node typings stay on the 20.x line
+      # Keep the Node typings on the 20.x line until they are upgraded deliberately
       - dependency-name: "@types/node"
         update-types:
           - version-update:semver-major

@@ -16,7 +16,7 @@ npm ci
 npm run build
 ```
 
-Needs Node.js 20 or newer.
+Needs Node.js 22 or newer.
 
 ## Configure
 

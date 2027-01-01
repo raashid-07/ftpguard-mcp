@@ -1,4 +1,4 @@
-// Runs every test file; Node 20 does not expand globs itself and Windows shells do not either.
+// Runs every test file; Windows shells do not expand globs.
 import { readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 

@@ -9,7 +9,7 @@ First version of ftpguard-mcp, forked from [mcp-server-ftp](https://github.com/a
 - `delete-directory` removes empty directories only. Recursion needs `recursive: true` and `FTP_ALLOW_RECURSIVE_DELETE=true`.
 - Root and login folders cannot be deleted or moved.
 - Errors and logs no longer contain server replies, usernames or remote paths.
-- Node.js 20 or newer.
+- Node.js 22 or newer.
 
 ### Added
 - Local backups with `list-backups` and `restore-backup` (`FTP_BACKUP_DIR`).
