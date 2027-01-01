@@ -9,14 +9,21 @@ For developers and agencies who maintain sites on hosting where FTP or SFTP is t
 > [alxspiker](https://github.com/alxspiker) and its contributors, who wrote most of this code. See
 > [What the fork changes](#what-the-fork-changes).
 
-**Not published yet.** Install from source:
+## Install
+
+Needs Node.js 22 or newer. CI tests Node 22 and 24 on macOS, Windows and Linux.
+
+From source:
 
 ```bash
+git clone https://github.com/raashid-07/ftpguard-mcp.git
+cd ftpguard-mcp
 npm ci
 npm run build
 ```
 
-Needs Node.js 22 or newer.
+Then point your MCP client at `build/index.js`, as shown below. Version 0.1.0 is not on npm yet; once it is, use
+`"command": "npx"` with `"args": ["-y", "ftpguard-mcp"]` instead.
 
 ## Configure
 
@@ -131,6 +138,12 @@ In parallel stress runs against the local test server, an FTPS connection that a
 sometimes got no reply and failed after the timeout. Upstream 1.4.1 showed it too (13 of 120 runs; this fork 6 of 48).
 Certificate rejection behaved correctly in the failures inspected. The cause is unknown and no real server was tested,
 so treat FTPS as less proven than SFTP. An upload that times out may be incomplete: check the file.
+
+## Testing status
+
+- Automated tests use throwaway FTP, FTPS and SFTP servers on the local machine.
+- One real hosting server has been tried, over SFTP and read-only. FTP and FTPS have not been tried on a real server.
+- One CI job on Windows with Node 20 (now unsupported) stalled once before the FTP size-limit test. The cause is unknown.
 
 ## Encrypted credentials
 
