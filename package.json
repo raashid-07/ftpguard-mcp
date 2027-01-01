@@ -5,7 +5,7 @@
   "main": "build/index.js",
   "type": "module",
   "bin": {
-    "ftpguard-mcp": "./build/index.js"
+    "ftpguard-mcp": "build/index.js"
   },
   "scripts": {
     "build": "tsc",
