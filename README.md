@@ -13,6 +13,8 @@ For developers and agencies who maintain sites on hosting where FTP or SFTP is t
 
 Needs Node.js 22 or newer. CI tests Node 22 and 24 on macOS, Windows and Linux.
 
+With npm, no clone needed: use `"command": "npx"` with `"args": ["-y", "ftpguard-mcp"]` in the configuration below.
+
 From source:
 
 ```bash
@@ -22,8 +24,7 @@ npm ci
 npm run build
 ```
 
-Then point your MCP client at `build/index.js`, as shown below. Version 0.1.0 is not on npm yet; once it is, use
-`"command": "npx"` with `"args": ["-y", "ftpguard-mcp"]` instead.
+Then point your MCP client at `build/index.js`.
 
 ## Configure
 
@@ -33,8 +34,8 @@ One server entry per site. SFTP example:
 {
   "mcpServers": {
     "my-site": {
-      "command": "node",
-      "args": ["/absolute/path/to/ftpguard-mcp/build/index.js"],
+      "command": "npx",
+      "args": ["-y", "ftpguard-mcp"],
       "env": {
         "FTP_PROTOCOL": "sftp",
         "FTP_HOST": "sftp.example.com",
@@ -149,6 +150,8 @@ so treat FTPS as less proven than SFTP. An upload that times out may be incomple
 
 `FTP_USER`, `FTP_PASSWORD` and `FTP_PASSPHRASE` accept `enc:` values (AES-256-GCM). The key comes from the OS keychain
 or `FTP_ENCRYPTION_KEY`; do not put the key in the same file as the values.
+
+The two helper commands below run from a source checkout.
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"

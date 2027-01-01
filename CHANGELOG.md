@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 — 2027-01-02
 
 First version of ftpguard-mcp, forked from [mcp-server-ftp](https://github.com/alxspiker/mcp-server-ftp) 1.4.1.
 

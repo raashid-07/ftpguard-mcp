@@ -55,7 +55,6 @@
   "optionalDependencies": {
     "keytar": "^7.9.0"
   },
-  "private": true,
   "contributors": [
     "alxspiker (https://github.com/alxspiker), author of mcp-server-ftp"
   ],
