@@ -45,8 +45,19 @@ export async function startFtp(root, { gate } = {}) {
 // A real OpenSSH SFTP subsystem, where one is installed: it supports the atomic rename extension.
 export const OPENSSH_SFTP = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server"].find((p) => fs.existsSync(p));
 
+// ssh2 occasionally generates an ed25519 key that it cannot parse itself; generate until it can.
+function generateHostKey() {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const key = utils.generateKeyPairSync("ed25519").private;
+    if (!(utils.parseKey(key) instanceof Error)) return key;
+  }
+  throw new Error("Could not generate a test host key");
+}
+
 export async function startSftp(root, { gate, openssh } = {}) {
-  const hostKey = utils.generateKeyPairSync("ed25519").private;
+  const hostKey = generateHostKey();
+  // Files a client left open (aborted transfer). Windows cannot remove their folder until they are closed.
+  const openFiles = new Set();
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
     client.on("error", () => {});
     client.on("authentication", (ctx) => {
@@ -56,7 +67,7 @@ export async function startSftp(root, { gate, openssh } = {}) {
     client.on("ready", () => {
       client.on("session", (accept) => {
         const session = accept();
-        if (!openssh) return session.on("sftp", (acceptSftp) => serveSftp(acceptSftp(), root, gate));
+        if (!openssh) return session.on("sftp", (acceptSftp) => serveSftp(acceptSftp(), root, gate, openFiles));
         session.on("subsystem", (acceptSubsystem) => {
           const channel = acceptSubsystem();
           const child = spawn(OPENSSH_SFTP, [], { cwd: root });
@@ -72,7 +83,12 @@ export async function startSftp(root, { gate, openssh } = {}) {
     protocol: "sftp",
     fingerprint: "SHA256:" + createHash("sha256").update(utils.parseKey(hostKey).getPublicSSH()).digest("base64").replace(/=+$/, ""),
     port: server.address().port,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () => new Promise((resolve) => {
+      for (const fd of openFiles) {
+        try { fs.closeSync(fd); } catch { /* already closed */ }
+      }
+      server.close(() => resolve());
+    }),
   };
 }
 
@@ -85,7 +101,7 @@ function quietLog() {
 
 // Minimal SFTP v3 file server over `root`: open/read/write/close/stat/realpath plus
 // directory list, mkdir, and delete so automation tests can walk a tree.
-function serveSftp(sftp, root, gate) {
+function serveSftp(sftp, root, gate, openFiles) {
   const handles = new Map();
   let next = 0;
   const local = (remote) => {
@@ -120,6 +136,7 @@ function serveSftp(sftp, root, gate) {
       if (err) return fail(reqid, err);
       const h = Buffer.alloc(4);
       h.writeUInt32BE(next, 0);
+      openFiles.add(fd);
       handles.set(next++, { fd });
       sftp.handle(reqid, h);
     });
@@ -153,6 +170,7 @@ function serveSftp(sftp, root, gate) {
       sftp.status(reqid, STATUS_CODE.OK);
       return;
     }
+    openFiles.delete(h.fd);
     fs.close(h.fd, (err) => (err ? fail(reqid, err) : sftp.status(reqid, STATUS_CODE.OK)));
   });
   sftp.on("FSTAT", (reqid, handle) => {

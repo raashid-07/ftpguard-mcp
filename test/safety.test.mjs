@@ -66,7 +66,7 @@ async function withServer(protocol, fn, options) {
     options?.gate?.release();
     await Promise.all(opened.map((c) => c.mcp.close()));
     await server.close();
-    await rm(base, { recursive: true, force: true });
+    await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
