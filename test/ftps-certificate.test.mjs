@@ -3,33 +3,22 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import selfsigned from "selfsigned";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { FtpClient } from "../build/ftp-client.js";
-
-const require = createRequire(import.meta.url);
-const FtpSrv = require("ftp-srv");
+import { startFtpServer } from "./helpers/ftp-server.mjs";
 
 test("FTPS verifies certificates by default and connects to a self-signed server only when explicitly configured", async () => {
   const root = await mkdtemp(join(tmpdir(), "mcp-ftps-test-"));
   const pems = await selfsigned.generate([{ name: "commonName", value: "unrelated.example" }], { algorithm: "sha256" });
-  const server = new FtpSrv({
-    url: "ftp://127.0.0.1:0",
-    pasv_url: "127.0.0.1",
-    tls: { key: pems.private, cert: pems.cert }
-  });
-  server.on("login", ({ username, password }, resolve, reject) => {
-    if (username === "tester" && password === "secret") resolve({ root });
-    else reject(new Error("Invalid test credentials"));
-  });
+  let server;
 
   try {
     await writeFile(join(root, "hello.txt"), "hello");
-    await server.listen();
-    const config = { host: "127.0.0.1", port: server.server.address().port, user: "tester", password: "secret", secure: true };
+    server = await startFtpServer({ root, username: "tester", password: "secret", tls: { key: pems.private, cert: pems.cert } });
+    const config = { host: "127.0.0.1", port: server.port, user: "tester", password: "secret", secure: true };
 
     await assert.rejects(new FtpClient(config).listDirectory("/"), /self-signed certificate/);
     const list = await new FtpClient({ ...config, rejectUnauthorized: false }).listDirectory("/");
@@ -67,7 +56,7 @@ test("FTPS verifies certificates by default and connects to a self-signed server
     assert.equal(allowedResult.isError, undefined);
     assert.equal(allowedResult.structuredContent.entries.find(item => item.name === "hello.txt")?.size, 5);
   } finally {
-    await server.close();
+    await server?.close();
     await rm(root, { recursive: true, force: true });
   }
 });

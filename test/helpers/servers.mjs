@@ -6,9 +6,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { startFtpServer } from "./ftp-server.mjs";
 
 const require = createRequire(import.meta.url);
-const { FtpSrv, FileSystem } = require("ftp-srv");
 const { Server, utils } = require("ssh2");
 const { STATUS_CODE, flagsToString } = utils.sftp;
 
@@ -24,22 +24,11 @@ export function createGate() {
 }
 
 export async function startFtp(root, { gate } = {}) {
-  class GatedFs extends FileSystem {
-    async read(fileName, options) {
-      if (gate) {
-        gate.reached();
-        await gate.opened;
-      }
-      return super.read(fileName, options);
-    }
-  }
-  const server = new FtpSrv({ url: "ftp://127.0.0.1:0", pasv_url: "127.0.0.1", log: quietLog() });
-  server.on("login", ({ connection, username, password }, resolve, reject) => {
-    if (username === USER && password === PASSWORD) resolve({ root, fs: new GatedFs(connection, { root, cwd: "/" }) });
-    else reject(new Error("Invalid test credentials"));
+  const server = await startFtpServer({
+    root, username: USER, password: PASSWORD,
+    beforeRead: gate && (() => { gate.reached(); return gate.opened; }),
   });
-  await server.listen();
-  return { protocol: "ftp", port: server.server.address().port, close: () => server.close() };
+  return { protocol: "ftp", port: server.port, close: server.close };
 }
 
 // A real OpenSSH SFTP subsystem, where one is installed: it supports the atomic rename extension.
@@ -90,13 +79,6 @@ export async function startSftp(root, { gate, openssh } = {}) {
       server.close(() => resolve());
     }),
   };
-}
-
-function quietLog() {
-  const noop = () => {};
-  const log = { trace: noop, debug: noop, info: noop, warn: noop, error: noop, fatal: noop };
-  log.child = () => log;
-  return log;
 }
 
 // Minimal SFTP v3 file server over `root`: open/read/write/close/stat/realpath plus
