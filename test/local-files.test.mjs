@@ -229,7 +229,7 @@ for (const protocol of ["ftp", "sftp"]) {
         }
         assert.equal(existsSync(join(serverRoot, "leak.txt")), false);
         // A remote failure (directory that doesn't exist) is reported, not swallowed.
-        // (SFTP only: the in-process ftp-srv throws an unhandled error of its own for this case.)
+        // (SFTP only: this case was never reliable against an in-process FTP server.)
         if (protocol === "sftp") {
           const failed = await client.callTool({ name: "upload-local-file", arguments: { localPath: join(localRoot, "ok.txt"), remotePath: "/no/such/dir/ok.txt" } });
           assert.equal(failed.isError, true);

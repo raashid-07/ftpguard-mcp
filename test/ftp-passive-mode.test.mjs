@@ -3,31 +3,17 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRequire } from "node:module";
 import selfsigned from "selfsigned";
 import { Client } from "basic-ftp";
 import { FtpClient } from "../build/ftp-client.js";
+import { startFtpServer } from "./helpers/ftp-server.mjs";
 
-const require = createRequire(import.meta.url);
-const FtpSrv = require("ftp-srv");
-
-// 192.0.2.1 is a documentation address nothing answers on. A function pasv_url keeps
-// ftp-srv from replacing it with the client's own address for local connections.
+// 192.0.2.1 is a documentation address nothing answers on.
 const ADVERTISED_HOST = "192.0.2.1";
 
 async function startNatLikeServer(root, { tls } = {}) {
-  const server = new FtpSrv({
-    url: "ftp://127.0.0.1:0",
-    pasv_url: () => ADVERTISED_HOST,
-    blacklist: ["EPSV"],
-    ...(tls ? { tls } : {})
-  });
-  server.on("login", ({ username, password }, resolve, reject) => {
-    if (username === "tester" && password === "secret") resolve({ root });
-    else reject(new Error("Invalid test credentials"));
-  });
-  await server.listen();
-  return { server, port: server.server.address().port };
+  const server = await startFtpServer({ root, username: "tester", password: "secret", pasvHost: ADVERTISED_HOST, epsv: false, tls });
+  return { server, port: server.port };
 }
 
 test("without EPSV, transfers use the control host instead of the host advertised in PASV", async () => {
